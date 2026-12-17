@@ -2,27 +2,27 @@
 
 Run with:  streamlit run app.py
 
-Text taken from scanned files is shown only with widgets that do not
-interpret Markdown or HTML (st.text, st.code, st.json and st.dataframe).
+This module handles navigation and session history. Layouts live in ui/.
 """
 
-from typing import Any
-
-import plotly.graph_objects as go
 import streamlit as st
 
-from core.config import APP_TITLE, CLASSIFICATION_THRESHOLDS, DISCLAIMER, MAX_FILE_SIZE
-from core.models import FileType, ScanResult, Severity
-from core.scanner import scan_file
+from core.config import APP_TITLE, DISCLAIMER
+from core.models import ScanResult
+from core.scanner import ANALYZERS, scan_file
 from reports.html_report import generate_html_report
 from reports.json_report import generate_json_report
 from reports.pdf_report import generate_pdf_report
-from utils.helpers import format_size, get_logger, report_filename
+from ui import components, views
+from ui.theme import apply_theme
+from utils.helpers import get_logger
 from utils.validators import ValidationError
 
 logger = get_logger("app")
 
 MAX_HISTORY = 20
+HISTORY_KEY = "history_choice"  # Key of the sidebar dropdown
+PENDING_KEY = "pending_scan_id"  # Scan to select on the next rerun
 
 # label: (generator, file extension, MIME type)
 REPORT_TYPES = {
@@ -31,21 +31,11 @@ REPORT_TYPES = {
     "JSON": (generate_json_report, "json", "application/json"),
 }
 
-SEVERITY_COLOURS = {
-    "INFO": "#8292a6",
-    "LOW": "#43a047",
-    "MEDIUM": "#f9a825",
-    "HIGH": "#ef6c00",
-    "CRITICAL": "#c62828",
-}
-
 
 def init_state() -> None:
     """Create the session variables on first run."""
     st.session_state.setdefault("history", {})  # scan number -> record
     st.session_state.setdefault("next_id", 1)
-    # NOTE: selected_id is NOT initialised here because the selectbox widget
-    # owns this key; direct assignment conflicts with Streamlit's widget state.
 
 
 def build_reports(result: ScanResult) -> dict[str, bytes]:
@@ -60,11 +50,10 @@ def build_reports(result: ScanResult) -> dict[str, bytes]:
 
 
 def run_scan(data: bytes, filename: str) -> None:
-    """Scan a file and store the result in the session history."""
+    """Scan a file, store the result and refresh the page."""
     try:
-        with st.spinner("Scanning..."):
-            result = scan_file(data, filename)
-            record = {"result": result, "reports": build_reports(result)}
+        result = scan_file(data, filename)
+        record = {"result": result, "reports": build_reports(result)}
     except ValidationError as error:
         st.error(str(error))
         return
@@ -80,237 +69,72 @@ def run_scan(data: bytes, filename: str) -> None:
         del history[next(iter(history))]
 
     st.session_state.next_id = scan_id + 1
-    st.session_state.selected_id = scan_id
+    # The dropdown already exists in this run, so select the scan on the next one
+    st.session_state[PENDING_KEY] = scan_id
+    st.rerun()
 
 
 def clear_history() -> None:
     """Remove all results from this session."""
     st.session_state.history = {}
-    # Cannot assign directly to a selectbox-owned key; remove it instead so
-    # the widget resets to its first option (or no option) on next render.
-    st.session_state.pop("selected_id", None)
+    st.session_state.pop(HISTORY_KEY, None)
 
 
-def show_sidebar() -> None:
-    """Show the scan history."""
+def show_sidebar() -> tuple[str, int | None]:
+    """Draw the sidebar and return the chosen view and scan number."""
     history = st.session_state.history
+    pending = st.session_state.pop(PENDING_KEY, None)
+    if pending is not None:
+        st.session_state[HISTORY_KEY] = pending
+
+    selected = None
     with st.sidebar:
-        st.header("Scan history")
-        if not history:
-            st.caption("No files scanned in this session.")
-            return
-
-        def label(scan_id: int) -> str:
-            result = history[scan_id]["result"]
-            return f"#{scan_id} {result.metadata.filename} ({result.score}/100)"
-
-        selected = st.selectbox(
-            "Previous scans",
-            options=list(reversed(history)),
-            format_func=label,
+        components.brand()
+        page = st.radio(
+            "Navigation", views.PAGES, key=views.NAV_KEY, label_visibility="collapsed"
         )
-        st.session_state.selected_id = selected
-        st.button("Clear history", on_click=clear_history)
+        st.divider()
 
+        if history:
+            def label(scan_id: int) -> str:
+                result = history[scan_id]["result"]
+                return f"#{scan_id} {result.metadata.filename} ({result.score}/100)"
 
-def risk_gauge(score: int) -> go.Figure:
-    """Build a gauge chart for the risk score."""
-    band_colours = ["#ffcdd2", "#ffe0b2", "#fff9c4", "#bbdefb", "#c8e6c9"]
-    steps = []
-    upper = 100
-    for (minimum, _), colour in zip(CLASSIFICATION_THRESHOLDS, band_colours):
-        steps.append({"range": [minimum, upper], "color": colour})
-        upper = minimum
-
-    figure = go.Figure(go.Indicator(
-        mode="gauge+number",
-        value=score,
-        number={"suffix": " / 100"},
-        gauge={
-            "axis": {"range": [0, 100]},
-            "bar": {"color": "#263238"},
-            "steps": steps,
-        },
-    ))
-    figure.update_layout(height=260, margin={"l": 30, "r": 30, "t": 30, "b": 10})
-    return figure
-
-
-def severity_chart(counts: dict[str, int]) -> go.Figure:
-    """Build a bar chart of findings per severity."""
-    figure = go.Figure(go.Bar(
-        x=list(counts),
-        y=list(counts.values()),
-        marker_color=[SEVERITY_COLOURS[name] for name in counts],
-    ))
-    figure.update_layout(
-        height=260,
-        margin={"l": 10, "r": 10, "t": 30, "b": 10},
-        yaxis={"title": "Findings", "rangemode": "tozero", "tickformat": "d"},
-    )
-    return figure
-
-
-def show_overview(result: ScanResult) -> None:
-    """Show the score, charts and recommendations."""
-    first, second, third = st.columns(3)
-    first.metric("Risk score", f"{result.score}/100")
-    second.metric("Classification", result.classification.value)
-    third.metric("Detected type", result.identification.detected_type.value)
-
-    if result.incomplete:
-        st.warning("Analysis incomplete. A low score does not mean the file is safe.")
-    for error in result.errors:
-        st.text(f"Note: {error}")
-
-    left, right = st.columns(2)
-    left.plotly_chart(risk_gauge(result.score))
-    right.plotly_chart(severity_chart(result.severity_counts()))
-
-    st.subheader("Recommendations")
-    for item in result.recommendations:
-        st.text(f"- {item}")
-
-
-def show_findings(result: ScanResult) -> None:
-    """List findings grouped by severity."""
-    if not result.findings:
-        st.info("No indicators were detected by the implemented checks.")
-        return
-
-    for severity in reversed(Severity):
-        group = [item for item in result.findings if item.severity == severity]
-        if not group:
-            continue
-        st.subheader(f"{severity.value} ({len(group)})")
-        for finding in group:
-            with st.expander(f"{finding.title} (+{finding.points} points)"):
-                st.text(finding.description)
-                st.caption(f"Rule: {finding.rule_id} | Category: {finding.category}")
-                if finding.evidence:
-                    st.code("\n".join(finding.evidence), language=None)
-                if finding.recommendation:
-                    st.text(f"Recommendation: {finding.recommendation}")
-
-
-def show_file_info(result: ScanResult) -> None:
-    """Show metadata, hashes and type validation."""
-    metadata = result.metadata
-    identification = result.identification
-
-    if identification.mismatch:
-        st.error("The extension does not match the file's content.")
-    elif (
-        identification.detected_type != FileType.UNKNOWN
-        and identification.expected_type == identification.detected_type
-    ):
-        st.success("The extension matches the detected content.")
-    else:
-        st.info("The extension is not one of the supported types.")
-
-    rows: list[tuple[str, Any]] = [
-        ("File name", metadata.filename),
-        ("Size", f"{metadata.size_human} ({metadata.size_bytes} bytes)"),
-        ("Extension", metadata.extension or "(none)"),
-        ("Detected type", identification.detected_type.value),
-        ("Identification", identification.description),
-        ("Confidence", identification.confidence),
-        ("MIME type", metadata.mime_type),
-        ("Scanned at (UTC)", metadata.scanned_at),
-    ]
-    st.dataframe(
-        [{"Property": name, "Value": str(value)} for name, value in rows],
-        hide_index=True,
-    )
-    st.text("MD5")
-    st.code(result.hashes.md5, language=None)
-    st.text("SHA-256")
-    st.code(result.hashes.sha256, language=None)
-
-
-def show_details(result: ScanResult) -> None:
-    """Show the information collected by the format-specific analyzer."""
-    if not result.details:
-        st.info("No format-specific details are available.")
-        return
-
-    simple = {}
-    for key, value in result.details.items():
-        is_table = (
-            isinstance(value, list) and value
-            and all(isinstance(item, dict) for item in value)
-        )
-        if is_table:
-            st.text(key.replace("_", " ").title())
-            st.dataframe(value, hide_index=True)
+            selected = st.selectbox(
+                "Scan history",
+                options=list(reversed(history)),
+                format_func=label,
+                key=HISTORY_KEY,
+            )
+            st.button("Clear history", on_click=clear_history)
         else:
-            simple[key] = value
+            st.caption("No files scanned in this session.")
 
-    if simple:
-        st.json(simple)
+        st.divider()
+        components.system_status(len(set(ANALYZERS.values())), len(history))
 
-
-def show_reports(record: dict[str, Any], scan_id: int) -> None:
-    """Show a download button for each report format."""
-    result: ScanResult = record["result"]
-    columns = st.columns(len(REPORT_TYPES))
-
-    for column, (label, (_, extension, mime)) in zip(columns, REPORT_TYPES.items()):
-        data = record["reports"].get(label)
-        if data is None:
-            column.error(f"The {label} report could not be generated.")
-            continue
-        column.download_button(
-            f"Download {label} report",
-            data=data,
-            file_name=report_filename(result.metadata.filename, extension),
-            mime=mime,
-            key=f"download-{label}-{scan_id}",
-        )
+    return page, selected
 
 
 def main() -> None:
-    """Draw the dashboard."""
-    st.set_page_config(page_title="DRUID Scanner", page_icon="🛡️", layout="wide")
+    """Draw the application."""
+    st.set_page_config(page_title="DRUID Scanner", page_icon="🌿", layout="wide")
     init_state()
+    apply_theme()
+    page, scan_id = show_sidebar()
 
     st.title(APP_TITLE)
     st.caption(DISCLAIMER)
 
-    uploaded = st.file_uploader(
-        f"Upload a file (maximum {format_size(MAX_FILE_SIZE)}): "
-        "APK, PDF, ZIP, EXE, DLL, PY or JS"
-    )
-    # No type filter, so that mismatched and renamed files can be examined
-    if st.button("Scan file", type="primary", disabled=uploaded is None):
-        run_scan(uploaded.getvalue(), uploaded.name)
-
-    show_sidebar()
-
-    scan_id = st.session_state.selected_id
     record = st.session_state.history.get(scan_id)
-    if record is None:
-        st.info("Upload a file and press Scan file to see the results.")
-        return
-
-    result: ScanResult = record["result"]
-    st.divider()
-    st.text(f"Results for: {result.metadata.filename}")
-
-    overview, findings, info, details = st.tabs(
-        ["Overview", "Findings", "File information", "Format analysis"]
-    )
-    with overview:
-        show_overview(result)
-    with findings:
-        show_findings(result)
-    with info:
-        show_file_info(result)
-    with details:
-        show_details(result)
-
-    st.subheader("Reports")
-    show_reports(record, scan_id)
+    if page == views.DASHBOARD:
+        views.render_dashboard(st.session_state.history)
+    elif page == views.SCANNER:
+        views.render_scanner(run_scan, lambda: record)
+    elif page == views.RESULTS:
+        views.render_results(record)
+    else:
+        views.render_reports(record, scan_id, REPORT_TYPES)
 
 
 if __name__ == "__main__":

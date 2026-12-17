@@ -8,6 +8,14 @@ maxUploadSize = 50
 # Do not send usage statistics, so the app works fully offline
 gatherUsageStats = false
 
-[server]
+[client]
 # Do not show internal error details in the browser
-hideErrorDetails = true
+showErrorDetails = "none"
+
+[theme]
+base = "dark"
+primaryColor = "#00804F"
+backgroundColor = "#020A05"
+secondaryBackgroundColor = "#08150D"
+textColor = "#E2EBDD"
+font = "sans serif"
