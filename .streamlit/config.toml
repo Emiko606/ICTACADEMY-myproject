@@ -1,0 +1,13 @@
+[server]
+# Listen only on this computer, so others on the network cannot connect
+address = "localhost"
+# Upload limit in MB (keep in step with MAX_FILE_SIZE in core/config.py)
+maxUploadSize = 50
+
+[browser]
+# Do not send usage statistics, so the app works fully offline
+gatherUsageStats = false
+
+[server]
+# Do not show internal error details in the browser
+hideErrorDetails = true
